@@ -78,16 +78,6 @@ K8s-Inspection-Operator 项目由以下六个核心模块组成：
   `anomaly_detected_total`（按 namespace、severity 分类的异常数）。
   注册到 controller-runtime 的 registry，自动暴露在 `:8080/metrics`。
 
-### 与项目一的可观测性联动
-
-Operator 暴露的 Prometheus Metrics 可以被外部 Prometheus 抓取，
-结合 Grafana 实现：
-
-- **可视化**：巡检次数、异常数、按 namespace/severity 分类的趋势
-- **二次告警**：当异常数突增时，Grafana 触发升级告警
-
-这是与项目一（K8s-Cilium-SRE-Platform）的完整可观测性闭环。
-
 ---
 
 ## 项目部署
