@@ -35,9 +35,9 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
-	inspectionv1alpha1 "github.com/nick/inspection-operator/api/v1alpha1"
-	"github.com/nick/inspection-operator/internal/controller"
-	"github.com/nick/inspection-operator/pkg/cooldown"
+	inspectionv1alpha1 "github.com/xinzhemo/inspection-operator/api/v1alpha1"
+	"github.com/xinzhemo/inspection-operator/internal/controller"
+	"github.com/xinzhemo/inspection-operator/pkg/cooldown"
 	// +kubebuilder:scaffold:imports
 )
 

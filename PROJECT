@@ -6,7 +6,7 @@ domain: example.com
 layout:
 - go.kubebuilder.io/v4
 projectName: inspection-operator
-repo: github.com/nick/inspection-operator
+repo: github.com/xinzhemo/inspection-operator
 resources:
 - api:
     crdVersion: v1
@@ -15,6 +15,6 @@ resources:
   domain: example.com
   group: inspection
   kind: InspectionPolicy
-  path: github.com/nick/inspection-operator/api/v1alpha1
+  path: github.com/xinzhemo/inspection-operator/api/v1alpha1
   version: v1alpha1
 version: "3"

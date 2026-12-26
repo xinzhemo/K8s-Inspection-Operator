@@ -24,7 +24,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
-	"github.com/nick/inspection-operator/test/utils"
+	"github.com/xinzhemo/inspection-operator/test/utils"
 )
 
 const namespace = "inspection-operator-system"
