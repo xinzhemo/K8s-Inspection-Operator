@@ -1,0 +1,71 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: inspection-rules
+  namespace: default
+data:
+  rules.yaml: |
+    rules:
+    - name: pod-failed
+      resource: pod
+      condition:
+        field: phase
+        op: "=="
+        value: 1
+      severity: critical
+      message: "Pod 处于 Failed 状态"
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: demo-pod
+  namespace: default
+  labels:
+    app: demo
+spec:
+  restartPolicy: Never
+  containers:
+  - name: fail
+    image: busybox:1.36
+    command: ["sh", "-c", "exit 1"]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: demo-svc
+  namespace: default
+spec:
+  selector:
+    app: demo
+  ports:
+  - port: 80
+    targetPort: 80
+---
+# 额外补一个 ready 端点，凑出 1/2 的效果
+apiVersion: discovery.k8s.io/v1
+kind: EndpointSlice
+metadata:
+  name: demo-svc-extra
+  namespace: default
+  labels:
+    kubernetes.io/service-name: demo-svc
+addressType: IPv4
+ports:
+- name: http
+  port: 80
+endpoints:
+- addresses: ["10.244.0.99"]
+  conditions:
+    ready: true
+---
+apiVersion: inspection.example.com/v1alpha1
+kind: InspectionPolicy
+metadata:
+  name: inspectionpolicy-sample
+  namespace: default
+spec:
+  targetNamespaces:
+    - default
+  rulesConfigMap: inspection-rules
+  intervalSeconds: 20
+  alertCooldown: 0

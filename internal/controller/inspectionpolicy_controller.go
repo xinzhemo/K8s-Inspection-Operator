@@ -18,22 +18,31 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strings"
 	"time"
 
-	"github.com/nick/inspection-operator/pkg/metrics"
+	inspectionv1alpha1 "github.com/xinzhemo/inspection-operator/api/v1alpha1"
+	"github.com/xinzhemo/inspection-operator/pkg/cooldown"
+	"github.com/xinzhemo/inspection-operator/pkg/metrics"
+	"github.com/xinzhemo/inspection-operator/pkg/notifier"
+	"github.com/xinzhemo/inspection-operator/pkg/rules"
 	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
-
-	inspectionv1alpha1 "github.com/nick/inspection-operator/api/v1alpha1"
-	"github.com/nick/inspection-operator/pkg/cooldown"
-	"github.com/nick/inspection-operator/pkg/notifier"
-	"github.com/nick/inspection-operator/pkg/rules"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 )
+
+const defaultIntervalSeconds = 60
 
 // InspectionPolicyReconciler reconciles a InspectionPolicy object
 type InspectionPolicyReconciler struct {
@@ -47,129 +56,148 @@ type InspectionPolicyReconciler struct {
 // +kubebuilder:rbac:groups=inspection.example.com,resources=inspectionpolicies/finalizers,verbs=update
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch
-// Reconcile is part of the main kubernetes reconciliation loop which aims to
-// move the current state of the cluster closer to the desired state.
-// TODO(user): Modify the Reconcile function to compare the state specified by
-// the InspectionPolicy object against the actual cluster state, and then
-// perform operations to make the cluster state reflect the state specified by
-// the user.
+// +kubebuilder:rbac:groups=coordination.k8s.io,resources=leases,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch
+// +kubebuilder:rbac:groups=discovery.k8s.io,resources=endpointslices,verbs=get;list;watch
 
-// For more details, check Reconcile and its Result here:
-// - https://pkg.go.dev/sigs.k8s.io/controller-runtime@v0.18.4/pkg/reconcile
+// Reconcile 按 InspectionPolicy.spec 定义的周期与规则巡检目标 namespace，
+// 命中异常后经冷却降噪推送飞书，并把巡检统计回写 Status。
 func (r *InspectionPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	logger := log.FromContext(ctx)
 	logger.Info("reconcile被触发", "namespace", req.Namespace, "name", req.Name)
 	metrics.InspectionTotal.Inc()
+
 	var policy inspectionv1alpha1.InspectionPolicy
 	if err := r.Get(ctx, req.NamespacedName, &policy); err != nil {
-		logger.Error(err, "无法读取inspectionpolicy")
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
+	if !policy.DeletionTimestamp.IsZero() {
+		return ctrl.Result{}, nil
+	}
 
-	logger.Info("成功读取inspectionpolicy",
-		"targetNamespaces", policy.Spec.TargetNamespaces,
-		"rulesConfigMap", policy.Spec.RulesConfigMap,
-		"intervalSeconds", policy.Spec.IntervalSeconds,
-	)
-	//configmap规则
+	interval := time.Duration(policy.Spec.IntervalSeconds) * time.Second
+	if interval <= 0 {
+		interval = defaultIntervalSeconds * time.Second
+	}
+	cooldownDuration := time.Duration(policy.Spec.AlertCooldown) * time.Second
+	if cooldownDuration < 0 {
+		cooldownDuration = 0
+	}
+
 	var cm corev1.ConfigMap
 	if err := r.Get(ctx, types.NamespacedName{
 		Namespace: policy.Namespace,
 		Name:      policy.Spec.RulesConfigMap,
 	}, &cm); err != nil {
-		logger.Info("无法读取configmap")
-		return ctrl.Result{}, err
+		if apierrors.IsNotFound(err) {
+			logger.Info("规则 ConfigMap 不存在，等待下一周期重试", "configmap", policy.Spec.RulesConfigMap)
+			return ctrl.Result{RequeueAfter: interval}, nil
+		}
+		return ctrl.Result{RequeueAfter: interval}, err
 	}
-	//解析yaml
 	rulesYaml, ok := cm.Data["rules.yaml"]
 	if !ok {
-		logger.Error(nil, "configmap里没有该.yaml")
-		return ctrl.Result{}, nil
+		logger.Error(nil, "configmap里没有 rules.yaml", "configmap", cm.Name)
+		return ctrl.Result{RequeueAfter: interval}, nil
 	}
 	rulesConfig, err := rules.ParseRules(rulesYaml)
 	if err != nil {
 		logger.Error(err, "解析规则失败")
-		return ctrl.Result{}, err
+		return ctrl.Result{RequeueAfter: interval}, err
 	}
-	logger.Info("规则加载成功", "ruleCount", len(rulesConfig.Rules))
+
+	var anomalyCount int64
+	var listErrs []error
+	var impactSummaries []string
 	for _, ns := range policy.Spec.TargetNamespaces {
 		var podList corev1.PodList
 		if err := r.List(ctx, &podList, client.InNamespace(ns)); err != nil {
 			logger.Error(err, "无法列出Pod", "namespace", ns)
+			metrics.ListErrorTotal.Inc()
+			listErrs = append(listErrs, fmt.Errorf("list pods in namespace %s: %w", ns, err))
 			continue
 		}
-
-		logger.Info("扫描namespace",
-			"namespace", ns,
-			"podCount", len(podList.Items),
-		)
-
 		for _, pod := range podList.Items {
-			/*硬编码逻辑
-			var totalRestarts int32
-			for _, cs := range pod.Status.ContainerStatuses {
-				totalRestarts += cs.RestartCount
-			}
-
-			if totalRestarts > 5 {
-				logger.Info("发现pod异常重启",
-					"namespace", pod.Namespace,
-					"name", pod.Name,
-					"restartcount", totalRestarts,
-					"severity", "critical",
-				)
-			*/
-			//利用ruleconfig.rules进行规则匹配
-			anomalies := rules.MatchPod(pod, rulesConfig.Rules)
-			for _, anomaly := range anomalies {
-				logger.Info("发现异常",
-					"namespace", anomaly.Namespace,
-					"pod", anomaly.PodName,
-					"rule", anomaly.RuleName,
-					"severity", anomaly.Severity,
-					"value", anomaly.Value,
-				)
-				//异常指标
+			for _, anomaly := range rules.MatchPod(pod, rulesConfig.Rules) {
+				anomalyCount++
 				metrics.AnomalyDetectedTotal.WithLabelValues(anomaly.Namespace, anomaly.Severity).Inc()
-				//冷却检查
-				anomalyKey := fmt.Sprintf("%s/%s/%s", anomaly.Namespace, anomaly.PodName, anomaly.RuleName)
-				cooldownDuartion := time.Duration(policy.Spec.AlertCooldown) * time.Second
-				if !r.CooldownCache.ShouldAlert(anomalyKey, cooldownDuartion) {
-					logger.Info("处于冷却期内，跳过告警", "key", anomalyKey)
-					continue
+				impact := "未关联service"
+				var svcList corev1.ServiceList
+				if err := r.List(ctx, &svcList, client.InNamespace(anomaly.Namespace)); err != nil {
+					logger.Error(err, "查询service失败", "namespace", anomaly.Namespace)
+					metrics.ListErrorTotal.Inc()
+					impact = "查询影响面失败"
 				} else {
-					if policy.Spec.NotifierWebhook != "" {
-						message := fmt.Sprintf(
-							"【告警】K8S巡检异常\nNamespace: %s\nPod: %s\n规则: %s\n严重等级: %s",
-							anomaly.Namespace, anomaly.PodName, anomaly.Message, anomaly.Severity,
-						)
-						if err := notifier.SendFeishuAlert(policy.Spec.NotifierWebhook, message); err != nil {
-							logger.Error(err, "飞书告警失败")
-						} else {
-							logger.Info("飞书告警已发送", "pod", anomaly.PodName)
+					for _, svc := range svcList.Items {
+						if len(svc.Spec.Selector) == 0 {
+							continue
 						}
+						if !labels.SelectorFromSet(svc.Spec.Selector).Matches(labels.Set(pod.Labels)) {
+							continue
+						}
+						var sliceList discoveryv1.EndpointSliceList
+						if err := r.List(ctx, &sliceList, client.InNamespace(anomaly.Namespace), client.MatchingLabels{discoveryv1.LabelServiceName: svc.Name}); err != nil {
+							logger.Error(err, "查询endpointslice失败", "service", svc.Name)
+							metrics.ListErrorTotal.Inc()
+							impact = "影响面查询失败"
+							continue
+						}
+						ready, total := 0, 0
+						for _, slice := range sliceList.Items {
+							for _, ep := range slice.Endpoints {
+								total++
+								if ep.Conditions.Ready == nil || *ep.Conditions.Ready {
+									ready++
+								}
+							}
+						}
+						impact = fmt.Sprintf("%s(%d%d)", svc.Name, ready, total)
+						break
 					}
 				}
-			}
-
-			if pod.Status.Phase == corev1.PodFailed {
-				logger.Info("Pod处于Failed",
-					"namespace", pod.Namespace,
-					"name", pod.Name,
-					"phase", pod.Status.Phase,
-					"severity", "critical",
+				impactSummaries = append(impactSummaries, fmt.Sprintf("%s:%s", anomaly.PodName, impact))
+				anomalyKey := fmt.Sprintf("%s/%s/%s", anomaly.Namespace, anomaly.PodName, anomaly.RuleName)
+				if !r.CooldownCache.ShouldAlert(anomalyKey, cooldownDuration) {
+					continue
+				}
+				if policy.Spec.NotifierWebhook == "" {
+					continue
+				}
+				message := fmt.Sprintf(
+					"【告警】K8S巡检异常\nNamespace: %s\nPod: %s\n规则: %s\n严重等级: %s\n异常值: %d\n影响面：%s",
+					anomaly.Namespace, anomaly.PodName, anomaly.Message, anomaly.Severity, anomaly.Value, impact,
 				)
-				metrics.AnomalyDetectedTotal.WithLabelValues(pod.Namespace, "critical").Inc()
+				if err := notifier.SendFeishuAlert(policy.Spec.NotifierWebhook, message); err != nil {
+					metrics.NotifyErrorTotal.Inc()
+					logger.Error(err, "飞书告警失败，不写入冷却以便下轮重试", "pod", anomaly.PodName)
+					continue
+				}
+				// 只有真正发送成功才写冷却
+				r.CooldownCache.MarkAlerted(anomalyKey)
 			}
 		}
 	}
+	r.CooldownCache.Clean(cooldownDuration)
 
-	return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+	now := metav1.Now()
+	policy.Status.LastInspectionTime = &now
+	policy.Status.TotalInspections++
+	policy.Status.TotalAnomalies += anomalyCount
+	policy.Status.ImpactSummary = strings.Join(impactSummaries, "|")
+	if err := r.Status().Update(ctx, &policy); err != nil {
+		logger.Error(err, "回写 InspectionPolicy Status 失败")
+		return ctrl.Result{RequeueAfter: interval}, err
+	}
+
+	if len(listErrs) > 0 {
+		return ctrl.Result{RequeueAfter: interval}, errors.Join(listErrs...)
+	}
+	return ctrl.Result{RequeueAfter: interval}, nil
 }
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *InspectionPolicyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&inspectionv1alpha1.InspectionPolicy{}).
+		For(&inspectionv1alpha1.InspectionPolicy{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
 		Complete(r)
 }

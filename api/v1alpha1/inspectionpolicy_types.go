@@ -53,6 +53,8 @@ type InspectionPolicyStatus struct {
 
 	// 累计发现异常数
 	TotalAnomalies int64 `json:"totalAnomalies,omitempty"`
+	//故障影响评估
+	ImpactSummary string `json:"impactSummary,omitempty"`
 }
 
 // +kubebuilder:object:root=true

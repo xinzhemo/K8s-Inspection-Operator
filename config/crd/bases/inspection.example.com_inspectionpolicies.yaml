@@ -68,6 +68,9 @@ spec:
           status:
             description: InspectionPolicyStatus 定义巡检的实际状态
             properties:
+              impactSummary:
+                description: 故障影响评估
+                type: string
               lastInspectionTime:
                 description: 最近一次巡检时间
                 format: date-time
