@@ -57,7 +57,7 @@ func SendFeishuAlertWithClient(httpClient *http.Client, webhook, text string) er
 		return fmt.Errorf("解析响应失败%w", err)
 	}
 	if result.Code != 0 {
-		fmt.Errorf("飞书解析业务码异常: code=%d,msg =%s", result.Code, result.Msg)
+		return fmt.Errorf("飞书解析业务码异常: code=%d,msg =%s", result.Code, result.Msg)
 	}
 	return nil
 }
