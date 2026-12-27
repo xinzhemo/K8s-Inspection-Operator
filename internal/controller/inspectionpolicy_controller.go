@@ -20,6 +20,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -164,7 +166,7 @@ func (r *InspectionPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Req
 					continue
 				}
 				message := fmt.Sprintf(
-					"【告警】K8S巡检异常\nNamespace: %s\nPod: %s\n规则: %s\n严重等级: %s\n异常值: %d\n影响面：%s",
+					"[告警]K8S巡检异常\nNamespace: %s\nPod: %s\n规则: %s\n严重等级: %s\n异常值: %d\n影响面：%s",
 					anomaly.Namespace, anomaly.PodName, anomaly.Message, anomaly.Severity, anomaly.Value, impact,
 				)
 				if err := notifier.SendFeishuAlert(policy.Spec.NotifierWebhook, message); err != nil {
@@ -177,6 +179,43 @@ func (r *InspectionPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Req
 			}
 		}
 	}
+	var probeFailures []string
+	for _, target := range policy.Spec.ProbeTargets {
+		ns, svc, path, err := parseProbeTarget(target)
+		if err != nil {
+			logger.Error(err, "拨测格式错误", "target", target)
+			continue
+		}
+		if err := r.probeService(ctx, ns, svc, path); err != nil {
+			ready, listErr := r.countReadyEndpoints(ctx, ns, svc)
+			var decision string
+			switch {
+			case listErr != nil:
+				decision = fmt.Sprintf("后端核算失败,拒绝摘流%v", listErr)
+				logger.Error(listErr, "统计endpointslice就绪后端失败", "namespace", ns, "service", svc)
+			case ready <= 1:
+				decision = fmt.Sprintf("可用后端%d个,拒绝摘流", ready)
+			default:
+				decision = fmt.Sprintf("可用后端%d个,允许摘流", ready)
+			}
+			probeFailures = append(probeFailures, fmt.Sprintf("%s/%s:%s (%v) %s", ns, svc, path, err, decision))
+			logger.Info("拨测失败", "namespace", ns, "service", svc, "path", path, "err", err)
+			anomalyKey := fmt.Sprintf("probe/%s/%s", ns, svc)
+			if !r.CooldownCache.ShouldAlert(anomalyKey, cooldownDuration) {
+				continue
+			}
+			if policy.Spec.NotifierWebhook == "" {
+				continue
+			}
+			message := fmt.Sprintf("[告警]K8s的连通性失败\nNamespace: %s\nService: %s\nPath: %s\n原因:%v\n处置:%s", ns, svc, path, err, decision)
+			if err := notifier.SendFeishuAlert(policy.Spec.NotifierWebhook, message); err != nil {
+				metrics.NotifyErrorTotal.Inc()
+				logger.Error(err, "拨测告警发送失败,不写入冷却", "service", svc)
+				continue
+			}
+			r.CooldownCache.MarkAlerted(anomalyKey)
+		}
+	}
 	r.CooldownCache.Clean(cooldownDuration)
 
 	now := metav1.Now()
@@ -184,6 +223,7 @@ func (r *InspectionPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	policy.Status.TotalInspections++
 	policy.Status.TotalAnomalies += anomalyCount
 	policy.Status.ImpactSummary = strings.Join(impactSummaries, "|")
+	policy.Status.DiagnosisSummary = strings.Join(probeFailures, "|")
 	if err := r.Status().Update(ctx, &policy); err != nil {
 		logger.Error(err, "回写 InspectionPolicy Status 失败")
 		return ctrl.Result{RequeueAfter: interval}, err
@@ -200,4 +240,132 @@ func (r *InspectionPolicyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&inspectionv1alpha1.InspectionPolicy{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
 		Complete(r)
+}
+func parseProbeTarget(target string) (namespace, service, path string, err error) {
+	parts := strings.SplitN(target, "/", 2)
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return "", "", "", fmt.Errorf("指针打印的格式为ns/svc:path,实际为%q", target)
+	}
+	namespace = parts[0]
+	svcPath := strings.SplitN(parts[1], ":", 2)
+	service = svcPath[0]
+	if service == "" {
+		return "", "", "", fmt.Errorf("缺少服务名称: %q", target)
+	}
+	path = "/"
+	if len(svcPath) == 2 && svcPath[1] != "" {
+		path = svcPath[1]
+	}
+	if !strings.HasPrefix(path, "/") {
+		path = "/" + path
+	}
+	return namespace, service, path, nil
+}
+
+const (
+	probePortName  = "http"
+	probeBodyLimit = 4 << 10
+)
+
+var probeHttpClient = &http.Client{Timeout: 3 * time.Second}
+
+func (r *InspectionPolicyReconciler) probeService(ctx context.Context, namespace, service, path string) error {
+	var svc corev1.Service
+	if err := r.Get(ctx, types.NamespacedName{Namespace: namespace, Name: service}, &svc); err != nil {
+		return fmt.Errorf("获取服务失败: %w", err)
+	}
+	switch {
+	case svc.Spec.Type == corev1.ServiceTypeExternalName:
+		return fmt.Errorf("服务 %s/%s 是 ExternalName 类型，无法在集群内拨测", namespace, service)
+	case svc.Spec.ClusterIP == "":
+		return fmt.Errorf("服务 %s/%s 尚未分配 ClusterIP", namespace, service)
+	case svc.Spec.ClusterIP == corev1.ClusterIPNone:
+		return fmt.Errorf("服务 %s/%s 是 Headless Service(ClusterIP=None)", namespace, service)
+	}
+	if len(svc.Spec.Ports) == 0 {
+		return fmt.Errorf("服务%s/%s未定义端口", namespace, service)
+	}
+	port := svc.Spec.Ports[0].Port
+	for _, p := range svc.Spec.Ports {
+		if p.Name == probePortName {
+			port = p.Port
+			break
+		}
+	}
+	u := url.URL{
+		Scheme: "http",
+		Host:   fmt.Sprintf("%s.%s.svc.cluster.local:%d", service, namespace, port),
+		Path:   path,
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return fmt.Errorf("构造请求失败: %w", err)
+	}
+	resp, err := probeHttpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("拨测请求失败: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return fmt.Errorf("拨测返回状态码%d", resp.StatusCode)
+	}
+	return nil
+}
+
+// 判断存活后端
+func (r *InspectionPolicyReconciler) countReadyEndpoints(ctx context.Context, namespace, service string) (int, error) {
+	var sliceList discoveryv1.EndpointSliceList
+	if err := r.List(ctx, &sliceList, client.InNamespace(namespace), client.MatchingLabels{discoveryv1.LabelServiceName: service}); err != nil {
+		return 0, fmt.Errorf("列出endpointslice切片失败:%w", err)
+	}
+	ready := 0
+	for _, slice := range sliceList.Items {
+		for _, ep := range slice.Endpoints {
+			if ep.Conditions.Ready == nil || *ep.Conditions.Ready {
+				ready++
+			}
+		}
+	}
+	return ready, nil
+}
+
+const connectivityReadycond = "example.com/connectivity-ready"
+
+func (r *InspectionPolicyReconciler) setReadiness(ctx context.Context, pod *corev1.Pod, ready bool, reason, message string) error {
+	declared := false
+	for _, gate := range pod.Spec.ReadinessGates {
+		if gate.ConditionType == connectivityReadycond {
+			declared = true
+			break
+		}
+	}
+	if !declared {
+		return nil
+	}
+	var current corev1.Pod
+	if err := r.Get(ctx, types.NamespacedName{Namespace: pod.Namespace, Name: pod.Name}, &current); err != nil {
+		return fmt.Errorf("获取Pod %s/%s失败：%w", pod.Namespace, pod.Name, err)
+	}
+	base := current.DeepCopy()
+	desired := corev1.ConditionFalse
+	if ready {
+		desired = corev1.ConditionTrue
+	}
+	found := false
+	for i := range current.Status.Conditions {
+		if current.Status.Conditions[i].Type == connectivityReadycond {
+			current.Status.Conditions[i].Status = desired
+			found = true
+			break
+		}
+		if !found {
+			current.Status.Conditions = append(current.Status.Conditions, corev1.PodCondition{
+				Type:               connectivityReadycond,
+				Status:             desired,
+				LastTransitionTime: metav1.Now(),
+			})
+		}
+		return r.Status().Patch(ctx, &current, client.MergeFrom(base))
+	}
+	return nil
 }

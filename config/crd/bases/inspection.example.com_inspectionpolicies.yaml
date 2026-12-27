@@ -52,6 +52,10 @@ spec:
               notifierWebhook:
                 description: 飞书 Webhook 地址
                 type: string
+              probeTarget:
+                items:
+                  type: string
+                type: array
               rulesConfigMap:
                 description: 巡检规则所在的 ConfigMap 名称
                 type: string
@@ -68,6 +72,9 @@ spec:
           status:
             description: InspectionPolicyStatus 定义巡检的实际状态
             properties:
+              diagnosisSummary:
+                description: 诊断失败清单
+                type: string
               impactSummary:
                 description: 故障影响评估
                 type: string

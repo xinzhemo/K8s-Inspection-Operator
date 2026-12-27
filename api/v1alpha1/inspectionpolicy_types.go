@@ -40,7 +40,8 @@ type InspectionPolicySpec struct {
 	AlertCooldown int `json:"alertCooldown,omitempty"`
 
 	// 飞书 Webhook 地址
-	NotifierWebhook string `json:"notifierWebhook,omitempty"`
+	NotifierWebhook string   `json:"notifierWebhook,omitempty"`
+	ProbeTargets    []string `json:"probeTarget,omitempty"`
 }
 
 // InspectionPolicyStatus 定义巡检的实际状态
@@ -55,6 +56,8 @@ type InspectionPolicyStatus struct {
 	TotalAnomalies int64 `json:"totalAnomalies,omitempty"`
 	//故障影响评估
 	ImpactSummary string `json:"impactSummary,omitempty"`
+	//诊断失败清单
+	DiagnosisSummary string `json:"diagnosisSummary,omitempty"`
 }
 
 // +kubebuilder:object:root=true
