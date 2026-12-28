@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -323,6 +324,7 @@ func (r *InspectionPolicyReconciler) probeService(ctx context.Context, namespace
 	if err != nil {
 		return fmt.Errorf("拨测请求失败: %w", err)
 	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, probeBodyLimit))
 	defer resp.Body.Close()
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		return fmt.Errorf("拨测返回状态码%d", resp.StatusCode)
@@ -371,9 +373,20 @@ func (r *InspectionPolicyReconciler) setReadiness(ctx context.Context, pod *core
 	}
 	found := false
 	for i := range current.Status.Conditions {
-		if current.Status.Conditions[i].Type == connectivityReadycond {
-			current.Status.Conditions[i].Status = desired
+		c := *&current.Status.Conditions[i]
+		if c.Type == connectivityReadycond {
 			found = true
+			//状态与信息都没变就返回 true
+			if c.Status == desired && c.Reason == reason && c.Message == message {
+				return nil
+			}
+			//只有真正状态翻转才刷新时间
+			if c.Status != desired {
+				c.Status = desired
+				c.LastTransitionTime = metav1.Now()
+			}
+			c.Reason = reason
+			c.Message = message
 			break
 		}
 	}
@@ -381,6 +394,8 @@ func (r *InspectionPolicyReconciler) setReadiness(ctx context.Context, pod *core
 		current.Status.Conditions = append(current.Status.Conditions, corev1.PodCondition{
 			Type:               connectivityReadycond,
 			Status:             desired,
+			Reason:             reason,
+			Message:            message,
 			LastTransitionTime: metav1.Now(),
 		})
 	}
@@ -422,12 +437,13 @@ func (r *InspectionPolicyReconciler) findUnhealthyPod(ctx context.Context, names
 			}
 			req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 			if err != nil {
-				return nil, fmt.Errorf("构造pod拨测请求失败", err)
+				return nil, fmt.Errorf("构造pod拨测请求失败:%w", err)
 			}
 			resp, err := probeHttpClient.Do(req)
 			if err != nil {
 				return r.getPodByRef(ctx, namespeace, ep.TargetRef.Name)
 			}
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, probeBodyLimit))
 			resp.Body.Close()
 			if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 				return r.getPodByRef(ctx, namespeace, ep.TargetRef.Name)
@@ -439,7 +455,7 @@ func (r *InspectionPolicyReconciler) findUnhealthyPod(ctx context.Context, names
 func (r *InspectionPolicyReconciler) getPodByRef(ctx context.Context, namespace, name string) (*corev1.Pod, error) {
 	var pod corev1.Pod
 	if err := r.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, &pod); err != nil {
-		return nil, fmt.Errorf("获取Pod %s/%s失败：%w", namespace, name, err)
+		return nil, fmt.Errorf("获取Pod %s/%s失败:%w", namespace, name, err)
 	}
 	return &pod, nil
 }

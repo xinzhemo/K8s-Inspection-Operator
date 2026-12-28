@@ -44,6 +44,9 @@ spec:
                 description: 同一异常告警冷却时间（秒）
                 minimum: 0
                 type: integer
+              enableDrain:
+                description: 根据就绪指针门禁进行操作
+                type: boolean
               intervalSeconds:
                 default: 60
                 description: 巡检周期（秒）
@@ -52,7 +55,8 @@ spec:
               notifierWebhook:
                 description: 飞书 Webhook 地址
                 type: string
-              probeTarget:
+              probeTargets:
+                description: 指针的参数
                 items:
                   type: string
                 type: array

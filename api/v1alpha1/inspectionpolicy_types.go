@@ -40,8 +40,11 @@ type InspectionPolicySpec struct {
 	AlertCooldown int `json:"alertCooldown,omitempty"`
 
 	// 飞书 Webhook 地址
-	NotifierWebhook string   `json:"notifierWebhook,omitempty"`
-	ProbeTargets    []string `json:"probeTarget,omitempty"`
+	NotifierWebhook string `json:"notifierWebhook,omitempty"`
+	//指针的参数
+	ProbeTargets []string `json:"probeTargets,omitempty"`
+	//根据就绪指针门禁进行操作
+	EnableDrain bool `json:"enableDrain,omitempty"`
 }
 
 // InspectionPolicyStatus 定义巡检的实际状态
