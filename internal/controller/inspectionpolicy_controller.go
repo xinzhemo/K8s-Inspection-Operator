@@ -53,6 +53,7 @@ type InspectionPolicyReconciler struct {
 	CooldownCache *cooldown.CooldownCache
 }
 
+// +kubebuilder:rbac:groups="",resources=pods/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=inspection.example.com,resources=inspectionpolicies,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=inspection.example.com,resources=inspectionpolicies/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=inspection.example.com,resources=inspectionpolicies/finalizers,verbs=update
@@ -166,7 +167,7 @@ func (r *InspectionPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Req
 					continue
 				}
 				message := fmt.Sprintf(
-					"[告警]K8S巡检异常\nNamespace: %s\nPod: %s\n规则: %s\n严重等级: %s\n异常值: %d\n影响面：%s",
+					"[告警]K8S巡检异常\nNamespace: %s\nPod: %s\n规则: %s\n严重等级: %s\n异常值: %d\n影响面:%s",
 					anomaly.Namespace, anomaly.PodName, anomaly.Message, anomaly.Severity, anomaly.Value, impact,
 				)
 				if err := notifier.SendFeishuAlert(policy.Spec.NotifierWebhook, message); err != nil {
@@ -200,6 +201,19 @@ func (r *InspectionPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Req
 			}
 			probeFailures = append(probeFailures, fmt.Sprintf("%s/%s:%s (%v) %s", ns, svc, path, err, decision))
 			logger.Info("拨测失败", "namespace", ns, "service", svc, "path", path, "err", err)
+			if policy.Spec.EnableDrain && listErr == nil && ready >= 2 {
+				badPod, findErr := r.findUnhealthyPod(ctx, ns, svc, path)
+				if findErr != nil {
+					logger.Error(findErr, "定位不健康pod失败", "namespace", ns, "service", svc)
+				} else if badPod != nil {
+					drainErr := r.setReadiness(ctx, badPod, false, "connectivityProbefailed", fmt.Sprintf("service%s/%s probe %s failed: %v", ns, svc, path, err))
+					if drainErr != nil {
+						logger.Error(drainErr, "写入摘流门禁失败", "pod", badPod.Namespace+"/"+badPod.Name)
+					} else {
+						logger.Info("一摘除不健康Pod", "pod", badPod.Namespace+"/"+badPod.Name, "service", ns+"/"+svc)
+					}
+				}
+			}
 			anomalyKey := fmt.Sprintf("probe/%s/%s", ns, svc)
 			if !r.CooldownCache.ShouldAlert(anomalyKey, cooldownDuration) {
 				continue
@@ -214,6 +228,10 @@ func (r *InspectionPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Req
 				continue
 			}
 			r.CooldownCache.MarkAlerted(anomalyKey)
+		} else if policy.Spec.EnableDrain {
+			if err := r.restorePodReadiness(ctx, ns, svc); err != nil {
+				logger.Error(err, "恢复pod门禁失败", "namespace", ns, "service", svc)
+			}
 		}
 	}
 	r.CooldownCache.Clean(cooldownDuration)
@@ -344,7 +362,7 @@ func (r *InspectionPolicyReconciler) setReadiness(ctx context.Context, pod *core
 	}
 	var current corev1.Pod
 	if err := r.Get(ctx, types.NamespacedName{Namespace: pod.Namespace, Name: pod.Name}, &current); err != nil {
-		return fmt.Errorf("获取Pod %s/%s失败：%w", pod.Namespace, pod.Name, err)
+		return fmt.Errorf("获取Pod %s/%s失败:%w", pod.Namespace, pod.Name, err)
 	}
 	base := current.DeepCopy()
 	desired := corev1.ConditionFalse
@@ -358,14 +376,104 @@ func (r *InspectionPolicyReconciler) setReadiness(ctx context.Context, pod *core
 			found = true
 			break
 		}
-		if !found {
-			current.Status.Conditions = append(current.Status.Conditions, corev1.PodCondition{
-				Type:               connectivityReadycond,
-				Status:             desired,
-				LastTransitionTime: metav1.Now(),
-			})
+	}
+	if !found {
+		current.Status.Conditions = append(current.Status.Conditions, corev1.PodCondition{
+			Type:               connectivityReadycond,
+			Status:             desired,
+			LastTransitionTime: metav1.Now(),
+		})
+	}
+	return r.Status().Patch(ctx, &current, client.MergeFrom(base))
+}
+func (r *InspectionPolicyReconciler) findUnhealthyPod(ctx context.Context, namespeace, service, path string) (*corev1.Pod, error) {
+	var sliceList discoveryv1.EndpointSliceList
+	if err := r.List(ctx, &sliceList, client.InNamespace(namespeace), client.MatchingLabels{discoveryv1.LabelServiceName: service}); err != nil {
+		return nil, fmt.Errorf("列出endpointslice失败: %w", err)
+	}
+	for _, slice := range sliceList.Items {
+		var port *int32
+		for i := range slice.Ports {
+			if slice.Ports[i].Port == nil {
+				continue
+			}
+			if slice.Ports[i].Name != nil && *slice.Ports[i].Name == probePortName {
+				port = slice.Ports[i].Port
+				break
+			}
+			if port == nil {
+				port = slice.Ports[i].Port
+			}
 		}
-		return r.Status().Patch(ctx, &current, client.MergeFrom(base))
+		if port == nil {
+			continue
+		}
+		for _, ep := range slice.Endpoints {
+			if ep.Conditions.Ready != nil && !*ep.Conditions.Ready {
+				continue
+			}
+			if len(ep.Addresses) == 0 || ep.TargetRef.Name == "" {
+				continue
+			}
+			u := url.URL{
+				Scheme: "http",
+				Host:   fmt.Sprintf("%s:%d", ep.Addresses[0], *port),
+				Path:   path,
+			}
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+			if err != nil {
+				return nil, fmt.Errorf("构造pod拨测请求失败", err)
+			}
+			resp, err := probeHttpClient.Do(req)
+			if err != nil {
+				return r.getPodByRef(ctx, namespeace, ep.TargetRef.Name)
+			}
+			resp.Body.Close()
+			if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+				return r.getPodByRef(ctx, namespeace, ep.TargetRef.Name)
+			}
+		}
+	}
+	return nil, nil
+}
+func (r *InspectionPolicyReconciler) getPodByRef(ctx context.Context, namespace, name string) (*corev1.Pod, error) {
+	var pod corev1.Pod
+	if err := r.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, &pod); err != nil {
+		return nil, fmt.Errorf("获取Pod %s/%s失败：%w", namespace, name, err)
+	}
+	return &pod, nil
+}
+func (r *InspectionPolicyReconciler) restorePodReadiness(ctx context.Context, namespace, service string) error {
+	var sliceList discoveryv1.EndpointSliceList
+	if err := r.List(ctx, &sliceList, client.InNamespace(namespace), client.MatchingLabels{discoveryv1.LabelServiceName: service}); err != nil {
+		return fmt.Errorf("列出endpointslice失败:%w", err)
+	}
+	for _, slice := range sliceList.Items {
+		for _, ep := range slice.Endpoints {
+			if ep.TargetRef == nil || ep.TargetRef.Kind != "Pod" || ep.TargetRef.Name == "" {
+				continue
+			}
+			var pod corev1.Pod
+			if err := r.Get(ctx, types.NamespacedName{Namespace: namespace, Name: ep.TargetRef.Name}, &pod); err != nil {
+				if apierrors.IsNotFound(err) {
+					continue
+				}
+				return fmt.Errorf("获取pod %s/%s失败:%w", namespace, ep.TargetRef.Name, err)
+			}
+			drained := false
+			for _, c := range pod.Status.Conditions {
+				if c.Type == connectivityReadycond && c.Status == corev1.ConditionFalse {
+					drained = true
+					break
+				}
+			}
+			if !drained {
+				continue
+			}
+			if err := r.setReadiness(ctx, &pod, true, "connectivityProbeREcovered", fmt.Sprintf("service%s/%s probe recoverd", namespace, service)); err != nil {
+				return fmt.Errorf("恢复pod%s/%s 门禁失败:%w", namespace, pod.Name, err)
+			}
+		}
 	}
 	return nil
 }
