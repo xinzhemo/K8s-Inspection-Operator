@@ -155,7 +155,7 @@ func (r *InspectionPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Req
 								}
 							}
 						}
-						impact = fmt.Sprintf("%s(%d%d)", svc.Name, ready, total)
+						impact = fmt.Sprintf("%s(%d/%d)", svc.Name, ready, total)
 						break
 					}
 				}
@@ -427,7 +427,7 @@ func (r *InspectionPolicyReconciler) findUnhealthyPod(ctx context.Context, names
 			if ep.Conditions.Ready != nil && !*ep.Conditions.Ready {
 				continue
 			}
-			if len(ep.Addresses) == 0 || ep.TargetRef.Name == "" || ep.TargetRef.Kind != "Pod" || ep.TargetRef == nil {
+			if ep.TargetRef == nil || len(ep.Addresses) == 0 || ep.TargetRef.Name == "" || ep.TargetRef.Kind != "Pod" {
 				continue
 			}
 			u := url.URL{

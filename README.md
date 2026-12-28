@@ -98,7 +98,7 @@ kubectl create namespace inspection-system
 cat > /tmp/rules.yaml <<'EOF'
 rules:
 - name: pod-crashloop
-  resource: Pod
+  resource: pod
   condition:
     field: restartCount
     op: ">"
