@@ -41,7 +41,6 @@ spec:
   - port: 80
     targetPort: 80
 ---
-# 额外补一个 ready 端点，凑出 1/2 的效果
 apiVersion: discovery.k8s.io/v1
 kind: EndpointSlice
 metadata:

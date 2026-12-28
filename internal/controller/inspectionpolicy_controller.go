@@ -230,7 +230,7 @@ func (r *InspectionPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Req
 			}
 			r.CooldownCache.MarkAlerted(anomalyKey)
 		} else if policy.Spec.EnableDrain {
-			if err := r.restorePodReadiness(ctx, ns, svc); err != nil {
+			if err := r.restorePodReadiness(ctx, ns, svc, path); err != nil {
 				logger.Error(err, "恢复pod门禁失败", "namespace", ns, "service", svc)
 			}
 		}
@@ -373,7 +373,7 @@ func (r *InspectionPolicyReconciler) setReadiness(ctx context.Context, pod *core
 	}
 	found := false
 	for i := range current.Status.Conditions {
-		c := *&current.Status.Conditions[i]
+		c := &current.Status.Conditions[i]
 		if c.Type == connectivityReadycond {
 			found = true
 			//状态与信息都没变就返回 true
@@ -427,7 +427,7 @@ func (r *InspectionPolicyReconciler) findUnhealthyPod(ctx context.Context, names
 			if ep.Conditions.Ready != nil && !*ep.Conditions.Ready {
 				continue
 			}
-			if len(ep.Addresses) == 0 || ep.TargetRef.Name == "" {
+			if len(ep.Addresses) == 0 || ep.TargetRef.Name == "" || ep.TargetRef.Kind != "Pod" || ep.TargetRef == nil {
 				continue
 			}
 			u := url.URL{
@@ -459,7 +459,7 @@ func (r *InspectionPolicyReconciler) getPodByRef(ctx context.Context, namespace,
 	}
 	return &pod, nil
 }
-func (r *InspectionPolicyReconciler) restorePodReadiness(ctx context.Context, namespace, service string) error {
+func (r *InspectionPolicyReconciler) restorePodReadiness(ctx context.Context, namespace, service, path string) error {
 	var sliceList discoveryv1.EndpointSliceList
 	if err := r.List(ctx, &sliceList, client.InNamespace(namespace), client.MatchingLabels{discoveryv1.LabelServiceName: service}); err != nil {
 		return fmt.Errorf("列出endpointslice失败:%w", err)
@@ -485,6 +485,41 @@ func (r *InspectionPolicyReconciler) restorePodReadiness(ctx context.Context, na
 			}
 			if !drained {
 				continue
+			}
+			//回切前直连pod ip 验证是否恢复
+			var port *int32
+			for i := range slice.Ports {
+				if slice.Ports[i].Port == nil {
+					continue
+				}
+				if slice.Ports[i].Name != nil && *slice.Ports[i].Name == probePortName {
+					port = slice.Ports[i].Port
+					break
+				}
+				if port == nil {
+					port = slice.Ports[i].Port
+				}
+			}
+			if port == nil || len(ep.Addresses) == 0 {
+				continue
+			}
+			u := url.URL{
+				Scheme: "http",
+				Host:   fmt.Sprintf("%s:%d", ep.Addresses[0], *port),
+				Path:   path,
+			}
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+			if err != nil {
+				return fmt.Errorf("构造回切验证请求失败: %w", err)
+			}
+			resp, err := probeHttpClient.Do(req)
+			if err != nil {
+				continue //未恢复则不回切
+			}
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, probeBodyLimit))
+			resp.Body.Close()
+			if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+				continue //还未恢复
 			}
 			if err := r.setReadiness(ctx, &pod, true, "connectivityProbeREcovered", fmt.Sprintf("service%s/%s probe recoverd", namespace, service)); err != nil {
 				return fmt.Errorf("恢复pod%s/%s 门禁失败:%w", namespace, pod.Name, err)
