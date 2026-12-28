@@ -1,6 +1,6 @@
 # Operator 镜像配置
 image:
-  repository: controller
+  repository: inspection-operator
   tag: latest
   pullPolicy: IfNotPresent
 

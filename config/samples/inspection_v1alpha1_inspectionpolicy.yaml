@@ -12,3 +12,6 @@ spec:
   rulesConfigMap: inspection-rules
   intervalSeconds: 30
   notifierWebhook: "https://open.feishu.cn/open-apis/bot/v2/hook/placeholder"
+  probeTargets:
+  - "default/demo-svc:/"
+  enableDrain: false

@@ -237,13 +237,14 @@ func (r *InspectionPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	}
 	r.CooldownCache.Clean(cooldownDuration)
 
+	base := policy.DeepCopy()
 	now := metav1.Now()
 	policy.Status.LastInspectionTime = &now
 	policy.Status.TotalInspections++
 	policy.Status.TotalAnomalies += anomalyCount
 	policy.Status.ImpactSummary = strings.Join(impactSummaries, "|")
 	policy.Status.DiagnosisSummary = strings.Join(probeFailures, "|")
-	if err := r.Status().Update(ctx, &policy); err != nil {
+	if err := r.Status().Patch(ctx, &policy, client.MergeFrom(base)); err != nil {
 		logger.Error(err, "回写 InspectionPolicy Status 失败")
 		return ctrl.Result{RequeueAfter: interval}, err
 	}

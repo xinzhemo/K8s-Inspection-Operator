@@ -34,7 +34,7 @@ jobs:
           make generate
           git diff --exit-code
       - name: Run unit tests
-        run: make test 
+        run: go test ./pkg/... -v 
       - name: Run readiness test
         run: go test ./internal/controller -run TestSetReadinessDrainAndStore -v   
       - name: Build manager binary

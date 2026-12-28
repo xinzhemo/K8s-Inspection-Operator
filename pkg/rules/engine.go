@@ -1,6 +1,8 @@
 package rules
 
 import (
+	"strings"
+
 	"gopkg.in/yaml.v3"
 	corev1 "k8s.io/api/core/v1"
 )
@@ -24,7 +26,7 @@ func ParseRules(yamlStr string) (*RulesConfig, error) {
 func MatchPod(pod corev1.Pod, rules []Rule) []Anomaly {
 	var anomalies []Anomaly
 	for _, rule := range rules {
-		if rule.Resource != "pod" {
+		if !strings.EqualFold(rule.Resource, "pod") {
 			continue
 		}
 		val, ok := extractField(pod, rule.Condition.Field)
