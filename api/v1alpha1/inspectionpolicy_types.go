@@ -31,6 +31,7 @@ type InspectionPolicySpec struct {
 
 	// 巡检周期（秒）
 	// +kubebuilder:validation:Minimum=10
+	// +kubebuilder:validation:Maximum=3600
 	// +kubebuilder:default=60
 	IntervalSeconds int `json:"intervalSeconds,omitempty"`
 

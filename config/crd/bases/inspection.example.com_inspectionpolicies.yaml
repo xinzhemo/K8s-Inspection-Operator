@@ -50,6 +50,7 @@ spec:
               intervalSeconds:
                 default: 60
                 description: 巡检周期（秒）
+                maximum: 3600
                 minimum: 10
                 type: integer
               notifierWebhook:
