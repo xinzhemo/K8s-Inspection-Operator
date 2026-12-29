@@ -130,7 +130,8 @@ func (r *InspectionPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Req
 				if err := r.List(ctx, &svcList, client.InNamespace(anomaly.Namespace)); err != nil {
 					logger.Error(err, "查询service失败", "namespace", anomaly.Namespace)
 					metrics.ListErrorTotal.Inc()
-					impact = "查询影响面失败"
+					var impacts []string
+					impacts = append(impacts, "影响面查询失败")
 				} else {
 					for _, svc := range svcList.Items {
 						if len(svc.Spec.Selector) == 0 {
@@ -156,7 +157,6 @@ func (r *InspectionPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Req
 							}
 						}
 						impact = fmt.Sprintf("%s(%d/%d)", svc.Name, ready, total)
-						break
 					}
 				}
 				impactSummaries = append(impactSummaries, fmt.Sprintf("%s:%s", anomaly.PodName, impact))
@@ -177,7 +177,7 @@ func (r *InspectionPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Req
 					continue
 				}
 				// 只有真正发送成功才写冷却
-				r.CooldownCache.MarkAlerted(anomalyKey)
+				r.CooldownCache.MarkAlerted(anomalyKey, cooldownDuration)
 			}
 		}
 	}
@@ -228,14 +228,14 @@ func (r *InspectionPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Req
 				logger.Error(err, "拨测告警发送失败,不写入冷却", "service", svc)
 				continue
 			}
-			r.CooldownCache.MarkAlerted(anomalyKey)
+			r.CooldownCache.MarkAlerted(anomalyKey, cooldownDuration)
 		} else if policy.Spec.EnableDrain {
 			if err := r.restorePodReadiness(ctx, ns, svc, path); err != nil {
 				logger.Error(err, "恢复pod门禁失败", "namespace", ns, "service", svc)
 			}
 		}
 	}
-	r.CooldownCache.Clean(cooldownDuration)
+	r.CooldownCache.Clean()
 
 	base := policy.DeepCopy()
 	now := metav1.Now()
