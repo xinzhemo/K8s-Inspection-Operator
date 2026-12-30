@@ -28,13 +28,13 @@ K8s-Inspection-Operator 是一个基于 Kubernetes Operator 机制的集群巡�
 **链路验证**：`故障注入 (CrashLoopBackOff)` → `Operator 检测日志` → `飞书实时告警`
 
 ![故障注入](docs/event.png)
-![检测流程](docs/flow.png)
+![验证效果](docs/drain-restore.jpg)
 
 ---
 
 ## 项目架构
 
-![系统架构图](docs/architestrue.png)
+![系统架构图](docs/architestrue.jpg)
 
 ### 核心模块
 
