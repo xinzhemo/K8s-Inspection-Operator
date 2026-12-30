@@ -21,7 +21,7 @@ spec:
           ports:
             - name: http
               containerPort: 80
-      #做摘流情况时打开下面两行，同时把 Policy 的 enableDrain 改成 true：
+      #做摘流情况时使用，同时把 Policy 的 enableDrain 改成 true：
       # readinessGates:
       #   - conditionType: example.com/connectivity-ready
 ---

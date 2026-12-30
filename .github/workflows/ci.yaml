@@ -36,7 +36,7 @@ jobs:
       - name: Run unit tests
         run: go test ./pkg/... -v 
       - name: Run readiness test
-        run: go test ./internal/controller -run TestSetReadinessDrainAndStore -v   
+        run: go test ./internal/controller -run TestSetReadinessDrainAndRestStore -v   
       - name: Build manager binary
         run: make build
 

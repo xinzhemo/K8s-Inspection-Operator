@@ -64,7 +64,7 @@ Reconcile ──┤
         │   失败 → countReadyEndpoints(核算 ready 后端数)          │
         │       ├─ listErr / ready <= 1 → 拒绝摘流               │
         │       └─ ready >= 2 → 允许摘流候选，写 DiagnosisSummary │
-        │ setPodReadiness(写 connectivity-ready Condition)        │
+        │ setReadiness(写 connectivity-ready Condition)        │
         │   → kubelet 重算 Pod Ready → EndpointSlice 摘流/回切    │
         └────────────────────────────────────────────────────────┘
 ```
@@ -260,4 +260,5 @@ kubectl run crash-pod --image=registry.k8s.io/pause:3.6 --restart=Always \
 ### 4. 查看巡检指标
 
 ```bash
-curl localhost:8080/metr
+kubectl -n inspection-operator-system port-forward deploy/inspection-operator-controller-manager 8080:8080
+curl localhost:8080/metrics

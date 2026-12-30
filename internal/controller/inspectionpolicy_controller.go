@@ -287,7 +287,11 @@ const (
 	probeBodyLimit = 4 << 10
 )
 
-var probeHttpClient = &http.Client{Timeout: 3 * time.Second}
+var probeHttpClient = &http.Client{
+	Timeout: 3 * time.Second,
+	Transport: &http.Transport{
+		DisableKeepAlives: true,
+	}}
 
 func (r *InspectionPolicyReconciler) probeService(ctx context.Context, namespace, service, path string) error {
 	var svc corev1.Service
